@@ -1,0 +1,139 @@
+
+name: GSA XD1 - Windows VST3 (Build from uploaded source ZIP)
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'GSA-XD1-Source.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-xd1:
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout uploaded ZIP
+        uses: actions/checkout@v4
+
+      - name: Extract complete XD1 source ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:GITHUB_WORKSPACE 'GSA-XD1-Source.zip'
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) {
+            throw 'GSA-XD1-Source.zip is missing. Upload that exact ZIP filename to the repository ROOT.'
+          }
+          $source = Join-Path $env:GITHUB_WORKSPACE 'xd1-extracted'
+          if (Test-Path -LiteralPath $source) {
+            Remove-Item -LiteralPath $source -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $source -Force
+
+          $required = @(
+            'CMakeLists.txt',
+            'Source/DSP/Engine.h',
+            'Source/DSP/MorphTone.h',
+            'Source/PluginProcessor.cpp',
+            'Resources/Brand/GSA_XD1_Logo.png',
+            'Resources/Brand/GSA_XD1_ProductMark.png'
+          )
+          foreach ($item in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $source $item))) {
+              throw "Required source file not found inside the ZIP: $item"
+            }
+          }
+          Write-Host 'Successfully unpacked GSA XD1 source.'
+          Get-FileHash -LiteralPath $zip -Algorithm SHA256 | Format-List
+
+      - name: Static source, GUI and preset tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @(
+            'check_cpp_structure.py',
+            'check_ui_contract.py',
+            'check_sound_layout.py',
+            'check_preset_categories.py',
+            'check_rainbow_skins.py',
+            'check_state_persistence.py',
+            'check_v07_features.py',
+            'check_gui_frozen.py'
+          )
+          foreach ($test in $tests) {
+            Write-Host "Running $test"
+            python (Join-Path 'xd1-extracted/Tests' $test)
+            if ($LASTEXITCODE -ne 0) {
+              throw "Static test failed: $test"
+            }
+          }
+
+      - name: Configure Windows x64 - Visual Studio 2022
+        shell: pwsh
+        run: |
+          cmake -S xd1-extracted -B build -G 'Visual Studio 17 2022' -A x64 -DGSA_XD1_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) {
+            throw 'CMake configure failed'
+          }
+
+      - name: Compile XD1 VST3 and unit tests
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) {
+            throw 'MSVC compilation failed'
+          }
+
+      - name: Test FM engine, MORPH, LFO, output and CHAOS
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) {
+            throw 'DSP regression tests failed'
+          }
+
+      - name: Package the compiled Windows VST3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildRoot = Join-Path $env:GITHUB_WORKSPACE 'build'
+          $bundles = @(
+            Get-ChildItem -LiteralPath $buildRoot -Recurse -Directory -Filter 'GSA XD1.vst3' |
+              Where-Object { $_.FullName -match '[\\/]GSAXD1_artefacts[\\/]' }
+          )
+          if ($bundles.Count -ne 1) {
+            Write-Host "Found $($bundles.Count) matching VST3 bundles."
+            Get-ChildItem -LiteralPath $buildRoot -Recurse -Directory -Filter '*.vst3' |
+              ForEach-Object { Write-Host $_.FullName }
+            throw 'Expected exactly one compiled GSA XD1.vst3 bundle.'
+          }
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item -LiteralPath $bundles[0].FullName -Destination (Join-Path $dist 'GSA XD1.vst3') -Recurse -Force
+
+          $standalone = @(
+            Get-ChildItem -LiteralPath $buildRoot -Recurse -File -Filter 'GSA XD1.exe' |
+              Where-Object { $_.FullName -match '[\\/]GSAXD1_artefacts[\\/]' }
+          )
+          if ($standalone.Count -gt 0) {
+            Copy-Item -LiteralPath $standalone[0].FullName -Destination (Join-Path $dist 'GSA XD1.exe') -Force
+          }
+
+          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath 'GSA-XD1-Windows-x64-VST3.zip' -Force
+          if (-not (Test-Path -LiteralPath 'GSA-XD1-Windows-x64-VST3.zip')) {
+            throw 'Compiled VST3 artifact ZIP was not created.'
+          }
+
+      - name: Upload compiled Windows VST3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSA-XD1-Windows-x64-VST3
+          path: GSA-XD1-Windows-x64-VST3.zip
+          if-no-files-found: error
+          retention-days: 30
